@@ -4,7 +4,8 @@
 사전 고정 사항
 - 주 분석: 전달 비율 20%, 보조: 0/10/30/100%
 - 전달 비율은 목표 비율이며 건수는 반올림 (평가 288건의 20% = 57.6 -> 58건, 실제 20.14%). 규칙은 selection.py
-- 전달 순위: 1위 점수 오름차순, 동점은 listing_id 순
+- 전달 순위: 1위 점수 오름차순. 점수가 정확히 같으면 고정 시드 + listing_id의 SHA-256 해시 순,
+  해시까지 같으면 listing_id 순 (처음에는 listing_id 순이었고 결과 확인 후 바꿨다. 평가셋에 동점이 없어 결과는 같다)
 - 모델 설정은 개발셋 정확도로만 결정하고, 평가셋은 확정된 설정으로 한 번만 예측
 """
 from pathlib import Path
@@ -71,7 +72,7 @@ def predict(text_col):
     r["top2_score"] = proba[np.arange(len(r)), order[:, 1]]
     r["margin"] = r.top1_score - r.top2_score
     r["correct"] = r.pred_leaf == r.true_leaf
-    # 전달 순위: 1위 점수 낮은 순, 동점은 listing_id 순
+    # 전달 순위: 1위 점수 낮은 순, 동점은 해시 순 (selection.py)
     r = rank_for_sending(r)
     r["referral_rank"] = np.arange(1, len(r) + 1)
     return r

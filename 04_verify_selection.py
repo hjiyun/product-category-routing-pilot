@@ -3,6 +3,7 @@
 
 03_train_evaluate.py가 저장한 outputs/test_predictions.csv를 03의 코드와 독립된 경로로 다시 계산해 대조한다.
 """
+import hashlib
 import math
 import sys
 from pathlib import Path
@@ -13,7 +14,7 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import make_pipeline
 
-from selection import COUNT_CAP, COUNT_RULE, n_to_send, rank_for_sending, select_to_send
+from selection import COUNT_CAP, COUNT_RULE, TIE_SEED, n_to_send, rank_for_sending, select_to_send, tie_key
 
 BASE = Path(__file__).parent
 saved = pd.read_csv(BASE / "outputs" / "test_predictions.csv")
@@ -33,6 +34,13 @@ def check(name, ok, detail=""):
 M = n_to_send(0.20, N)
 
 
+def _expected_order(t, seed=TIE_SEED):
+    """명시한 규칙을 selection.py와 따로 구현한 것: 점수, SHA-256(시드:ID), ID 순."""
+    rows = [(float(sc), hashlib.sha256(f"{seed}:{i}".encode("utf-8")).hexdigest(), i)
+            for i, sc in zip(t.listing_id, t.top1_score)]
+    return [i for _, _, i in sorted(rows)]
+
+
 def _raises(fn):
     try:
         fn()
@@ -44,7 +52,7 @@ def _raises(fn):
 print("== 1) 전달 대상 선택에 쓰이는 정보 ==")
 # listing_id와 top1_score 두 열만 가지고 순위를 다시 만든다. 정답 관련 열은 읽지 않는다.
 two = saved[["listing_id", "top1_score"]].sample(frac=1, random_state=7)  # 행 순서도 섞는다
-rerank = two.sort_values(["top1_score", "listing_id"]).listing_id.to_list()
+rerank = _expected_order(two)
 saved_order = saved.sort_values("referral_rank").listing_id.to_list()
 check("점수와 ID 두 열만으로 같은 전달 순위가 재현됨", rerank == saved_order)
 check("전달 순위가 1부터 N까지 빠짐없이 한 번씩", sorted(saved.referral_rank) == list(range(1, N + 1)))
@@ -56,7 +64,7 @@ check(f"20% 전달 표시가 순위 {M}위 이내와 일치",
 rng = np.random.default_rng(0)
 shuffled = saved.assign(true_leaf=rng.permutation(saved.true_leaf.to_numpy()))
 shuffled["correct"] = shuffled.pred_leaf == shuffled.true_leaf
-sel_shuffled = set(shuffled.sort_values(["top1_score", "listing_id"]).listing_id.head(M))
+sel_shuffled = set(_expected_order(shuffled)[:M])
 check(f"정답 라벨을 섞어도 선택되는 {M}건이 같음", sel_shuffled == set(saved_order[:M]))
 
 # ---------- 2) 순위와 정답 여부의 행 정렬 ----------
@@ -107,7 +115,7 @@ freq = np.bincount(np.concatenate(draws), minlength=N) / len(draws)
 print(f"  [참고] 상품별로 뽑힌 비율: 최소 {freq.min():.3f}, 최대 {freq.max():.3f}, 기대 {M / N:.3f}")
 
 # ---------- 4) 동점 처리 ----------
-print("\n== 4) 동점일 때 ID 순서가 선택을 바꾸는가 ==")
+print("\n== 4) 실제 평가 결과에서 동점 처리가 선택을 바꾸는가 ==")
 s = saved.sort_values("referral_rank").reset_index(drop=True)
 n_tied = int(s.top1_score.duplicated(keep=False).sum())
 min_gap = float(np.diff(s.top1_score).min())
@@ -116,9 +124,11 @@ for rate in RATES:
     k = n_to_send(rate, N)
     gap = s.top1_score[k] - s.top1_score[k - 1]
     check(f"{rate:.0%} 경계({k}위와 {k + 1}위)에 동점 없음", gap > 0, f"점수 차 {gap:.5f}")
-    alt = set(saved.sort_values(["top1_score", "listing_id"], ascending=[True, False]).listing_id.head(k))
-    check(f"{rate:.0%}: ID 역순으로 동점을 풀어도 같은 상품이 선택됨", alt == set(s.listing_id[:k]))
-print("  [참고] listing_id는 Leaf 순서대로 매겨져 있어, 경계에 동점이 생기면 ID 순 처리가 앞 번호 Leaf를 먼저 보낸다.")
+    by_id = set(saved.sort_values(["top1_score", "listing_id"]).listing_id.head(k))
+    by_id_desc = set(saved.sort_values(["top1_score", "listing_id"], ascending=[True, False]).listing_id.head(k))
+    check(f"{rate:.0%}: 동점을 ID 순이나 ID 역순으로 풀어도 같은 상품이 선택됨",
+          by_id == by_id_desc == set(s.listing_id[:k]))
+print("  [참고] 동점이 없으므로 이전 규칙(ID 순)으로 계산한 결과와 현재 규칙(해시 순)의 결과가 같다.")
 
 # ---------- 5) 전달 건수 규칙 ----------
 print("\n== 5) 전달 건수 계산 규칙 ==")
@@ -182,18 +192,32 @@ bare = mixed[["listing_id", "top1_score"]]
 check("정오, 정답 Leaf, 단서 수준을 뒤집어도 선택이 같음", select_to_send(flipped, 4) == sel)
 check("정답 관련 열이 아예 없어도 선택이 같음", select_to_send(bare, 4) == sel)
 
+TIED_EXPECTED = ["P0001", "P0002", "P0011"]  # 시드 20261128에서 한 번 계산해 고정한 값
 # (라) 경계에서 동점인 표: 0.10 한 건 뒤에 0.30이 여섯 건. 3건을 전달하면 동점 중 2건만 들어간다.
 tied = small([("P0011", 0.30, "B", False), ("P0003", 0.30, "A", True), ("P0012", 0.30, "B", False),
               ("P0001", 0.10, "A", True), ("P0002", 0.30, "A", True), ("P0013", 0.30, "B", False),
               ("P0004", 0.30, "A", True), ("P0014", 0.85, "B", True)])
 sel_t = select_to_send(tied, 3)
-check("경계 동점: 명시한 규칙(동점은 ID 오름차순)대로 선택", sel_t == ["P0001", "P0002", "P0003"], f"{sel_t}")
+check("경계 동점: 명시한 규칙(점수, 해시, ID 순)을 따로 구현한 결과와 같음", sel_t == _expected_order(tied)[:3], f"{sel_t}")
+check("경계 동점: 고정된 기대값과 같음 (실행마다 달라지지 않음)", sel_t == TIED_EXPECTED, f"기대 {TIED_EXPECTED}")
+check("경계 동점: 점수가 더 낮은 상품이 항상 먼저", sel_t[0] == "P0001")
+full_t = rank_for_sending(tied).listing_id.to_list()
+check("경계 동점: 동점 구간 밖의 순서는 시드를 바꿔도 같음",
+      all(rank_for_sending(tied, seed=sd).listing_id.to_list()[0] == full_t[0]
+          and rank_for_sending(tied, seed=sd).listing_id.to_list()[-1] == full_t[-1] for sd in range(20)))
+check("경계 동점: 시드를 바꾸면 동점 구간의 순서가 달라질 수 있음 (ID 순으로 고정되어 있지 않음)",
+      len({tuple(rank_for_sending(tied, seed=sd).listing_id.to_list()[1:7]) for sd in range(20)}) > 1)
 check("경계 동점: 정확히 3건, 중복 없음", len(sel_t) == 3 == len(set(sel_t)))
 check("경계 동점: 동점 여섯 건 전체가 선택되는 구간에서는 ID와 무관하게 같은 집합",
       set(select_to_send(tied, 7)) == set(tied[tied.top1_score <= 0.30].listing_id))
 picked_leaf = tied.set_index("listing_id").leaf_key[sel_t[1:]].to_list()
 print(f"  [참고] 동점 여섯 건(앞 번호 Leaf 3건, 뒤 번호 Leaf 3건) 중 선택된 2건의 Leaf: {picked_leaf}. "
-      "ID 순 처리는 앞 번호 Leaf만 보낸다. 이 표에서 뒤 번호 Leaf의 동점 상품은 모두 오답이다.")
+      "이전 규칙(ID 순)이라면 항상 앞 번호 Leaf 2건(P0002, P0003)이다.")
+# 동점이 많은 표에서 해시 순이 앞 번호 Leaf로 쏠리지 않는지: 앞 Leaf 500건, 뒤 Leaf 500건이 모두 동점
+big = pd.DataFrame({"listing_id": [f"P{i:04d}" for i in range(1, 1001)], "top1_score": 0.5})
+front = sum(int(i[1:]) <= 500 for i in select_to_send(big, 200))
+check("동점 1,000건 중 200건 선택: 앞 번호 절반에서 뽑힌 비율이 50% 근처 (40~60%)", 80 <= front <= 120,
+      f"앞 번호 {front}건, 뒤 번호 {200 - front}건. ID 순이라면 앞 번호 200건")
 
 # (마) 입력 행 순서를 바꾼 표: 같은 대상이 같은 순서로 선택되어야 한다
 rng_p = np.random.default_rng(3)
@@ -209,14 +233,20 @@ check("행 순서를 200번 섞고 뒤집어도 전체 순위가 같음 (동점 
 # (바) 규칙을 지킬 수 없는 입력은 거부한다
 dup_id = pd.concat([mixed, mixed.iloc[[0]]], ignore_index=True)
 check("ID가 중복이면 오류", _raises(lambda: rank_for_sending(dup_id)))
+dup_index = mixed.copy()
+dup_index.index = [0] * len(dup_index)
+check("입력 표의 인덱스가 모두 같아도 행 수와 선택이 그대로",
+      len(rank_for_sending(dup_index)) == len(mixed) and select_to_send(dup_index, 4) == sel)
 check("점수가 비어 있으면 오류", _raises(lambda: rank_for_sending(mixed.assign(top1_score=[None] + [0.5] * 9))))
-check("ID 자릿수가 다르면 오류 (P10이 P2보다 앞서는 문제)",
-      _raises(lambda: rank_for_sending(pd.DataFrame({"listing_id": ["P2", "P10"], "top1_score": [0.3, 0.3]}))))
+check("동점 키가 실행마다 같은 SHA-256 값 (P0001의 앞 16자리가 고정값과 일치)",
+      tie_key("P0001") == hashlib.sha256(f"{TIE_SEED}:P0001".encode("utf-8")).hexdigest()
+      and tie_key("P0001").startswith("9b889c4e4702ad0d"))
+near = pd.DataFrame({"listing_id": ["P0002", "P0001"], "top1_score": [0.3, 0.3 + 1e-12]})
+check("점수를 반올림하지 않음: 1e-12 차이도 점수 순으로 처리", select_to_send(near, 1) == ["P0002"])
 
 # (사) 실제 평가 결과가 같은 함수로 재현되는가
 check("실제 평가 결과: 저장된 순위가 선택 함수의 결과와 같음",
       rank_for_sending(saved[["listing_id", "top1_score"]].sample(frac=1, random_state=11)).listing_id.to_list() == saved_order)
-check("실제 평가 결과: ID 자릿수가 모두 같음", saved.listing_id.str.len().nunique() == 1)
 
 if failures:
     print(f"\n검증 실패 {len(failures)}건:")
