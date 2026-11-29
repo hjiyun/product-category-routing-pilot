@@ -251,6 +251,7 @@ SPLIT_COUNTS = [("train", 15), ("dev", 4), ("test", 6)]
 TYPE_MIX = {"품목 직접 표기": 28, "호환 대상 강조": 24, "구성품 강조": 20,
             "상세에서만 드러남": 18, "입력 부족": 10}
 HELDOUT_RATE = 0.30  # 평가 판매글 중 평가 전용 문구를 쓰는 비율(입력 부족 유형 제외)
+MAX_RETRIES = 50     # 제목과 상세가 겹칠 때 다시 생성하는 횟수 상한
 
 
 def make_listing(rng, leaf, spec, model, variant, color, etype, split):
@@ -302,12 +303,18 @@ def main():
             gid += 1
             for k in range(4):
                 etype = types[g * 4 + k]
-                for _ in range(50):  # 제목·상세가 모두 같은 판매글은 다시 생성
+                # 제목과 상세가 모두 같은 판매글은 허용하지 않는다. 다시 생성해도 겹치면 중단한다.
+                for _ in range(MAX_RETRIES):
                     title, detail, ev, fam = make_listing(
                         rng, leaf, spec, model, variant, color, etype, splits[g])
                     title = rng.choice(PREFIXES) + title
                     if (title, detail) not in seen:
                         break
+                else:
+                    raise RuntimeError(
+                        f"{MAX_RETRIES}회 다시 생성해도 제목과 상세가 겹칩니다: "
+                        f"Leaf={leaf}, 모델={model}, 형태={variant}, 유형={etype}. "
+                        "문구 사전을 늘리거나 판매글 수를 줄여야 합니다.")
                 seen.add((title, detail))
                 lid += 1
                 rows.append(dict(

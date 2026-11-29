@@ -2,11 +2,11 @@
 """텍스트 분류기 학습 -> 평가셋 점수 저장 -> 전달 정책 비교 -> 정확도 증가 조건 계산 -> 그래프.
 
 사전 고정 사항
-- 주 분석: 전달 비율 20% (평가 288건 중 58건), 보조: 0/10/30/100%
+- 주 분석: 전달 비율 20%, 보조: 0/10/30/100%
+- 전달 비율은 목표 비율이며 건수는 반올림 (평가 288건의 20% = 57.6 -> 58건, 실제 20.14%). 규칙은 selection.py
 - 전달 순위: 1위 점수 오름차순, 동점은 listing_id 순
 - 모델 설정은 개발셋 정확도로만 결정하고, 평가셋은 확정된 설정으로 한 번만 예측
 """
-import math
 from pathlib import Path
 
 import matplotlib
@@ -17,6 +17,8 @@ import pandas as pd
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import make_pipeline
+
+from selection import COUNT_CAP, COUNT_RULE, n_to_send, rank_for_sending
 
 BASE = Path(__file__).parent
 OUT = BASE / "outputs"
@@ -70,18 +72,15 @@ def predict(text_col):
     r["margin"] = r.top1_score - r.top2_score
     r["correct"] = r.pred_leaf == r.true_leaf
     # 전달 순위: 1위 점수 낮은 순, 동점은 listing_id 순
-    r = r.sort_values(["top1_score", "listing_id"]).reset_index(drop=True)
+    r = rank_for_sending(r)
     r["referral_rank"] = np.arange(1, len(r) + 1)
     return r
 
 
 pred = predict("text_full")
 N, E = len(pred), int((~pred.correct).sum())
+print(f"\n전달 건수 규칙: {COUNT_RULE}, 건수 한도: {COUNT_CAP}")
 print(f"\n== 평가셋 == N={N}, 텍스트 오답 E={E}, 정확도 {(N - E) / N:.1%}")
-
-
-def n_referred(rate):
-    return int(math.floor(rate * N + 0.5))
 
 
 def policy_table(r):
@@ -89,7 +88,7 @@ def policy_table(r):
     wrong = (~r.correct).to_numpy()
     rows = []
     for rate in RATES:
-        M = n_referred(rate)
+        M = n_to_send(rate, n)  # 전역 N이 아니라 받은 표의 행 수로 계산
         W = int(wrong[:M].sum())
         rows.append({
             "목표 전달 비율": f"{rate:.0%}", "전달 건수 M": M, "실제 전달 비율": M / n,
@@ -111,7 +110,7 @@ pol.to_csv(OUT / "policy_comparison.csv", index=False, encoding="utf-8-sig")
 # 무작위 전달의 변동 폭 (기댓값은 M/N, 여기서는 2,000회 추출의 분포만 확인)
 rng = np.random.default_rng(SEED)
 wrong = (~pred.correct).to_numpy()
-M_main = n_referred(MAIN_RATE)
+M_main = n_to_send(MAIN_RATE, N)
 sims = np.array([wrong[rng.choice(N, M_main, replace=False)].sum() for _ in range(2000)])
 print(f"\n무작위 {M_main}건 전달 2,000회: 포착 오답 평균 {sims.mean():.1f}건, "
       f"5~95% 범위 {np.percentile(sims, 5):.0f}~{np.percentile(sims, 95):.0f}건, 최대 {sims.max()}건")
@@ -119,7 +118,7 @@ print(f"\n무작위 {M_main}건 전달 2,000회: 포착 오답 평균 {sims.mean
 print("\n== 전달 비율을 늘릴 때 추가로 얻는 것 ==")
 inc = []
 for a, b in [(0.10, 0.20), (0.20, 0.30)]:
-    Ma, Mb = n_referred(a), n_referred(b)
+    Ma, Mb = n_to_send(a, N), n_to_send(b, N)
     inc.append({"구간": f"{a:.0%} -> {b:.0%}", "추가 전달 건수": Mb - Ma,
                 "추가 포착 오답": int(wrong[Ma:Mb].sum()),
                 "추가분 중 오답 비율": wrong[Ma:Mb].mean()})
@@ -133,7 +132,7 @@ inc.to_csv(OUT / "incremental.csv", index=False, encoding="utf-8-sig")
 print("\n== 이미지 단계에서 전체 정확도가 증가하는 조건: 기대 순개선 = W*r - (M-W)*h ==")
 be = []
 for rate in [0.10, 0.20, 0.30]:
-    M = n_referred(rate)
+    M = n_to_send(rate, N)
     W = int(wrong[:M].sum())
     row = {"전달 비율": f"{rate:.0%}", "전달 M": M, "오답 W": W, "정답 M-W": M - W}
     for h in HARM_RATES:
@@ -219,7 +218,7 @@ fig, ax = plt.subplots(figsize=(8, 5.4), dpi=200)
 ax.plot([0, 100], [0, 100], color="#9c9c9c", lw=1.5, ls=(0, (4, 3)), label="무작위 전달 (기댓값)")
 ax.plot(x, y, color=BLUE, lw=2, label="낮은 점수 우선 전달")
 for rate in [0.10, 0.20, 0.30]:
-    Mr = n_referred(rate)
+    Mr = n_to_send(rate, N)
     Wr = int(wrong[:Mr].sum())
     ax.plot(Mr / N * 100, Wr / E * 100, "o", ms=8, color=BLUE, mec="white", mew=2, zorder=3)
     if rate != MAIN_RATE:
