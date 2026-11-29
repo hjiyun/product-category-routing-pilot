@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""텍스트 분류기 학습 -> 평가셋 점수 저장 -> 이관 정책 비교 -> 손익분기 계산 -> 그래프.
+"""텍스트 분류기 학습 -> 평가셋 점수 저장 -> 전달 정책 비교 -> 정확도 증가 조건 계산 -> 그래프.
 
 사전 고정 사항
-- 주 분석: 이관율 20% (평가 288건 중 58건), 보조: 0/10/30/100%
-- 이관 순위: 1위 점수 오름차순, 동점은 listing_id 순
+- 주 분석: 전달 비율 20% (평가 288건 중 58건), 보조: 0/10/30/100%
+- 전달 순위: 1위 점수 오름차순, 동점은 listing_id 순
 - 모델 설정은 개발셋 정확도로만 결정하고, 평가셋은 확정된 설정으로 한 번만 예측
 """
 import math
@@ -69,7 +69,7 @@ def predict(text_col):
     r["top2_score"] = proba[np.arange(len(r)), order[:, 1]]
     r["margin"] = r.top1_score - r.top2_score
     r["correct"] = r.pred_leaf == r.true_leaf
-    # 이관 순위: 1위 점수 낮은 순, 동점은 listing_id 순
+    # 전달 순위: 1위 점수 낮은 순, 동점은 listing_id 순
     r = r.sort_values(["top1_score", "listing_id"]).reset_index(drop=True)
     r["referral_rank"] = np.arange(1, len(r) + 1)
     return r
@@ -92,35 +92,35 @@ def policy_table(r):
         M = n_referred(rate)
         W = int(wrong[:M].sum())
         rows.append({
-            "목표 이관율": f"{rate:.0%}", "이관 건수 M": M, "실제 이관율": M / n,
+            "목표 전달 비율": f"{rate:.0%}", "전달 건수 M": M, "실제 전달 비율": M / n,
             "포착 오답 W": W, "무작위 기대 포착률": M / n,
             "낮은 점수 포착률": W / e if e else np.nan,
-            "이관 상품 중 오답 비율": W / M if M else np.nan,
-            "미이관 오답 수": e - W,
-            "미이관 상품 정확도": 1 - (e - W) / (n - M) if n > M else np.nan,
+            "전달 상품 중 오답 비율": W / M if M else np.nan,
+            "남은 오답 수": e - W,
+            "넘기지 않은 상품 정확도": 1 - (e - W) / (n - M) if n > M else np.nan,
         })
     return pd.DataFrame(rows)
 
 
-# ---------- 3) 이관 정책 비교 ----------
+# ---------- 3) 전달 정책 비교 ----------
 pol = policy_table(pred)
-print("\n== 이관 정책 비교 ==")
+print("\n== 전달 정책 비교 ==")
 print(pol.to_string(index=False, float_format=lambda x: f"{x:.1%}"))
 pol.to_csv(OUT / "policy_comparison.csv", index=False, encoding="utf-8-sig")
 
-# 무작위 이관의 변동 폭 (기댓값은 M/N, 여기서는 2,000회 추출의 분포만 확인)
+# 무작위 전달의 변동 폭 (기댓값은 M/N, 여기서는 2,000회 추출의 분포만 확인)
 rng = np.random.default_rng(SEED)
 wrong = (~pred.correct).to_numpy()
 M_main = n_referred(MAIN_RATE)
 sims = np.array([wrong[rng.choice(N, M_main, replace=False)].sum() for _ in range(2000)])
-print(f"\n무작위 {M_main}건 이관 2,000회: 포착 오답 평균 {sims.mean():.1f}건, "
+print(f"\n무작위 {M_main}건 전달 2,000회: 포착 오답 평균 {sims.mean():.1f}건, "
       f"5~95% 범위 {np.percentile(sims, 5):.0f}~{np.percentile(sims, 95):.0f}건, 최대 {sims.max()}건")
 
-print("\n== 이관율을 늘릴 때 추가로 얻는 것 ==")
+print("\n== 전달 비율을 늘릴 때 추가로 얻는 것 ==")
 inc = []
 for a, b in [(0.10, 0.20), (0.20, 0.30)]:
     Ma, Mb = n_referred(a), n_referred(b)
-    inc.append({"구간": f"{a:.0%} -> {b:.0%}", "추가 이관 건수": Mb - Ma,
+    inc.append({"구간": f"{a:.0%} -> {b:.0%}", "추가 전달 건수": Mb - Ma,
                 "추가 포착 오답": int(wrong[Ma:Mb].sum()),
                 "추가분 중 오답 비율": wrong[Ma:Mb].mean()})
 inc = pd.DataFrame(inc)
@@ -135,7 +135,7 @@ be = []
 for rate in [0.10, 0.20, 0.30]:
     M = n_referred(rate)
     W = int(wrong[:M].sum())
-    row = {"이관율": f"{rate:.0%}", "이관 M": M, "오답 W": W, "정답 M-W": M - W}
+    row = {"전달 비율": f"{rate:.0%}", "전달 M": M, "오답 W": W, "정답 M-W": M - W}
     for h in HARM_RATES:
         row[f"h={h:.0%}일 때 경계 복구율(초과해야 증가)"] = (M - W) * h / W if W else np.nan
         row[f"h={h:.0%}일 때 기대 훼손 건수"] = (M - W) * h
@@ -153,7 +153,7 @@ pred.to_csv(OUT / "test_predictions.csv", index=False, encoding="utf-8-sig")
 def breakdown(col):
     g = pred.groupby(col).agg(건수=("correct", "size"), 오답=("correct", lambda s: int((~s).sum())),
                               정확도=("correct", "mean"), 평균점수=("top1_score", "mean"),
-                              이관20=("referred_at_20", "sum"))
+                              전달20=("referred_at_20", "sum"))
     return g.sort_values("정확도")
 
 
@@ -174,11 +174,11 @@ cols = ["listing_id", "title", "detail_text", "true_leaf", "pred_leaf", "top1_sc
         "expression_type", "evidence_level", "template_family", "referral_rank"]
 missed = err[~err.referred_at_20].sort_values("top1_score", ascending=False)
 caught = err[err.referred_at_20].sort_values("top1_score")
-print(f"\n== 20% 이관으로 놓친 오답 {len(missed)}건 (점수 높은 순) ==")
+print(f"\n== 20% 전달로 놓친 오답 {len(missed)}건 (점수 높은 순) ==")
 print(missed[cols].to_string(index=False, float_format=lambda x: f"{x:.3f}"))
-print(f"\n== 20% 이관으로 포착한 오답 {len(caught)}건 (점수 낮은 순, 앞 10건) ==")
+print(f"\n== 20% 전달로 포착한 오답 {len(caught)}건 (점수 낮은 순, 앞 10건) ==")
 print(caught[cols].head(10).to_string(index=False, float_format=lambda x: f"{x:.3f}"))
-print("\n== 오답 유형별 20% 이관 포착 ==")
+print("\n== 오답 유형별 20% 전달 포착 ==")
 has_clue = np.where(err.evidence_level == "단서 없음", "식별 단서 없음", "식별 단서 있음")
 by_clue = err.groupby(has_clue).agg(전체오답=("correct", "size"), 포착=("referred_at_20", "sum"))
 by_clue.loc["전체"] = by_clue.sum()
@@ -196,8 +196,8 @@ cmp_ = pd.DataFrame({
     "입력": ["상품명만", "상품명+상세"],
     "정확도": [pred_t.correct.mean(), pred.correct.mean()],
     "오답 수": [int((~pred_t.correct).sum()), E],
-    "20% 이관 포착 오답": [pol_t.loc[2, "포착 오답 W"], pol.loc[2, "포착 오답 W"]],
-    "20% 이관 포착률": [pol_t.loc[2, "낮은 점수 포착률"], pol.loc[2, "낮은 점수 포착률"]],
+    "20% 전달 포착 오답": [pol_t.loc[2, "포착 오답 W"], pol.loc[2, "포착 오답 W"]],
+    "20% 전달 포착률": [pol_t.loc[2, "낮은 점수 포착률"], pol.loc[2, "낮은 점수 포착률"]],
 })
 print("\n== 보조 실험: 입력 비교 (같은 설정, 같은 평가 상품) ==")
 print(cmp_.to_string(index=False, float_format=lambda x: f"{x:.1%}"))
@@ -216,8 +216,8 @@ INK, INK2, GRID, BLUE = "#191919", "#666666", "#e6e6e6", "#257de0"
 x = np.arange(N + 1) / N * 100
 y = np.concatenate([[0], np.cumsum(wrong)]) / E * 100
 fig, ax = plt.subplots(figsize=(8, 5.4), dpi=200)
-ax.plot([0, 100], [0, 100], color="#9c9c9c", lw=1.5, ls=(0, (4, 3)), label="무작위 이관 (기댓값)")
-ax.plot(x, y, color=BLUE, lw=2, label="낮은 점수 우선 이관")
+ax.plot([0, 100], [0, 100], color="#9c9c9c", lw=1.5, ls=(0, (4, 3)), label="무작위 전달 (기댓값)")
+ax.plot(x, y, color=BLUE, lw=2, label="낮은 점수 우선 전달")
 for rate in [0.10, 0.20, 0.30]:
     Mr = n_referred(rate)
     Wr = int(wrong[:Mr].sum())
@@ -227,15 +227,15 @@ for rate in [0.10, 0.20, 0.30]:
                     textcoords="offset points", ha="left", color=INK2, fontsize=9)
 W = int(wrong[:M].sum())
 ax.plot([M / N * 100] * 2, [M / N * 100, W / E * 100], color=INK2, lw=1, ls=":")
-ax.annotate(f"이관율 20%: 상품 {M}건 이관\n전체 오답 {E}건 중 {W}건 포착 ({W / E:.0%})\n무작위 기대 {M / N * E:.1f}건 ({M / N:.0%})",
+ax.annotate(f"전달 비율 20%: 상품 {M}건 전달\n전체 오답 {E}건 중 {W}건 포착 ({W / E:.0%})\n무작위 기대 {M / N * E:.1f}건 ({M / N:.0%})",
             (M / N * 100, W / E * 100), xytext=(37, 81),
             textcoords="data", color=INK, fontsize=10, va="center",
             arrowprops=dict(arrowstyle="-", color=INK2, lw=0.8))
 ax.set_xlim(0, 100); ax.set_ylim(0, 103)
 ax.set_xticks(range(0, 101, 10)); ax.set_yticks(range(0, 101, 20))
-ax.set_xlabel("이관율: 평가 상품 중 다음 단계로 보낸 비율 (%)", color=INK2)
-ax.set_ylabel("오답 포착률: 전체 텍스트 오답 중 이관된 비율 (%)", color=INK2)
-ax.set_title(f"낮은 점수 우선 이관과 무작위 이관의 오답 포착률\n합성 평가 상품 {N}건 · 텍스트 정확도 {(N - E) / N:.1%}",
+ax.set_xlabel("전달 비율: 평가 상품 중 다음 단계로 보낸 비율 (%)", color=INK2)
+ax.set_ylabel("오답 포착률: 전체 텍스트 오답 중 전달된 비율 (%)", color=INK2)
+ax.set_title(f"낮은 점수 우선 전달과 무작위 전달의 오답 포착률\n합성 평가 상품 {N}건, 텍스트 정확도 {(N - E) / N:.1%}",
              loc="left", color=INK, fontsize=12)
 ax.grid(color=GRID, lw=0.8); ax.set_axisbelow(True)
 for s in ("top", "right"):
